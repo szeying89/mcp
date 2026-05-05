@@ -1,11 +1,14 @@
 [project]
-name = "demo-mcp-server"
+name = "cve-mcp-server"
 version = "0.1.0"
 requires-python = ">=3.10"
-dependencies = ["mcp[cli]>=1.0.0"]
+dependencies = [
+    "mcp[cli]>=1.0.0",
+    "httpx>=0.27.0",
+]
 
 [project.scripts]
-demo-mcp-server = "server:mcp"
+cve-mcp-server = "server:mcp"
 
 [build-system]
 requires = ["hatchling"]
