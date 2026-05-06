@@ -1,6 +1,6 @@
 # CVE MCP Server
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches CVE information from **NIST NVD** and **VulnCheck**, and enriches results with **MITRE ATT&CK** TTPs.
+A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches CVE information from **NIST NVD** and **VulnCheck**, enriches results with **MITRE ATT&CK** TTPs, and generates **attack graph visualizations**.
 
 ## Tools
 
@@ -21,6 +21,28 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches 
 | `search_attack_techniques(keyword, tactic, limit)` | Search techniques by name/description keyword |
 | `get_attack_tactic(tactic)` | List all techniques for a tactic, e.g. `initial-access` |
 | `get_cve_with_ttps(cve_id)` | Full CVE details + matched ATT&CK techniques |
+
+### Attack graph tools
+
+| Tool | Description |
+|------|-------------|
+| `build_attack_graph(cve_id)` | Build and visualize the attack graph for a single CVE |
+| `build_multi_cve_graph(cve_ids)` | Build a combined graph for multiple CVEs showing shared TTPs |
+
+Both graph tools return:
+- **`nodes` / `edges`** — structured JSON for custom renderers (D3.js, Cytoscape.js, etc.)
+- **`mermaid`** — Mermaid diagram source, paste into [mermaid.live](https://mermaid.live) or any Mermaid-aware renderer
+- **`dot`** — Graphviz DOT source, render with `dot -Tsvg graph.dot > graph.svg`
+
+### Graph node colours
+
+| Node type | Colour | Meaning |
+|-----------|--------|---------|
+| CVE | Red | The vulnerability |
+| Technique | Blue | ATT&CK technique matched from CVE description |
+| Sub-technique | Light blue | ATT&CK sub-technique |
+| Tactic | Green | ATT&CK tactic phase |
+| Weakness | Purple | CWE weakness from NVD |
 
 ## Resources
 
@@ -47,12 +69,6 @@ pip install -e .
 python server.py
 ```
 
-Or with the MCP CLI:
-
-```bash
-mcp run server.py
-```
-
 ## Connecting to Claude Desktop
 
 ```json
@@ -73,11 +89,38 @@ mcp run server.py
 ## Example Usage
 
 ```
-get_cve("CVE-2021-44228")                          # Log4Shell — NVD + VulnCheck
-get_cve_with_ttps("CVE-2021-44228")                # Log4Shell + matched ATT&CK techniques
-get_attack_technique("T1190")                       # Exploit Public-Facing Application
-get_attack_technique("T1059.001")                   # PowerShell sub-technique
+# Single CVE attack graph (Mermaid + Graphviz DOT)
+build_attack_graph("CVE-2021-44228")
+
+# Multi-CVE campaign graph showing shared TTPs
+build_multi_cve_graph(["CVE-2021-44228", "CVE-2021-45046", "CVE-2021-4104"])
+
+# CVE lookups
+get_cve("CVE-2024-3400")
+get_cve_with_ttps("CVE-2023-44487")
+
+# ATT&CK exploration
+get_attack_technique("T1190")
 search_attack_techniques("phishing", tactic="initial-access")
-get_attack_tactic("lateral-movement")               # All lateral movement techniques
-search_cves_nist("openssh", severity="CRITICAL")
+get_attack_tactic("lateral-movement")
+```
+
+## Rendering the Mermaid Output
+
+Paste the `mermaid` field value into any of these:
+- [mermaid.live](https://mermaid.live) — online live editor
+- GitHub / GitLab markdown (fenced ` ```mermaid ` block)
+- VS Code with the [Mermaid Preview](https://marketplace.visualstudio.com/items?itemName=bierner.markdown-mermaid) extension
+
+## Rendering the Graphviz DOT Output
+
+```bash
+# Install Graphviz
+apt install graphviz   # Debian/Ubuntu
+brew install graphviz  # macOS
+
+# Render to SVG or PNG
+echo '<dot output>' > graph.dot
+dot -Tsvg graph.dot -o graph.svg
+dot -Tpng graph.dot -o graph.png
 ```

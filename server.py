@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from typing import Any
 
 import httpx
@@ -17,8 +18,8 @@ TAXII_API_ROOT = "https://attack-taxii.mitre.org/api/v21"
 NVD_API_KEY = os.getenv("NVD_API_KEY")
 VULNCHECK_API_KEY = os.getenv("VULNCHECK_API_KEY")
 
-# Cache the Enterprise ATT&CK collection ID after first lookup
 _attack_collection_id: str | None = None
+_tactics_cache: dict[str, dict[str, Any]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +155,174 @@ async def _fetch_attack_objects(
         return resp.json().get("objects", [])
 
 
+async def _get_tactics_map() -> dict[str, dict[str, Any]]:
+    """Returns mapping from phase shortname (e.g. 'initial-access') to {id, name, url}."""
+    global _tactics_cache
+    if _tactics_cache:
+        return _tactics_cache
+
+    objects = await _fetch_attack_objects({"match[type]": "x-mitre-tactic"})
+    for obj in objects:
+        shortname = obj.get("x_mitre_shortname", "")
+        if not shortname:
+            continue
+        ext_refs = obj.get("external_references", [])
+        attack_ref = next(
+            (r for r in ext_refs if r.get("source_name") == "mitre-attack"), {}
+        )
+        _tactics_cache[shortname] = {
+            "id": attack_ref.get("external_id", shortname),
+            "name": obj.get("name", shortname),
+            "url": attack_ref.get("url", ""),
+        }
+
+    return _tactics_cache
+
+
+# ---------------------------------------------------------------------------
+# Attack graph helpers
+# ---------------------------------------------------------------------------
+
+_NODE_COLORS: dict[str, tuple[str, str]] = {
+    "cve":          ("#e74c3c", "#ffffff"),
+    "technique":    ("#2980b9", "#ffffff"),
+    "subtechnique": ("#5dade2", "#ffffff"),
+    "tactic":       ("#27ae60", "#ffffff"),
+    "weakness":     ("#8e44ad", "#ffffff"),
+}
+
+
+def _safe_id(text: str) -> str:
+    """Convert any string to a safe alphanumeric identifier."""
+    return re.sub(r"[^A-Za-z0-9]", "_", text)
+
+
+def _build_mermaid(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    title: str = "",
+) -> str:
+    lines: list[str] = ["graph LR"]
+    lines += [
+        "    classDef cve fill:#e74c3c,stroke:#c0392b,color:#fff,font-weight:bold",
+        "    classDef technique fill:#2980b9,stroke:#1a5276,color:#fff",
+        "    classDef subtechnique fill:#5dade2,stroke:#2980b9,color:#fff",
+        "    classDef tactic fill:#27ae60,stroke:#1e8449,color:#fff,font-weight:bold",
+        "    classDef weakness fill:#8e44ad,stroke:#6c3483,color:#fff",
+        "",
+    ]
+    if title:
+        lines.append(f"    %% {title}")
+        lines.append("")
+
+    for node in nodes:
+        nid = _safe_id(node["id"])
+        label = node["label"].replace('"', "'")
+        ntype = node.get("type", "technique")
+        lines.append(f'    {nid}["{label}"]:::{ntype}')
+
+    lines.append("")
+
+    for edge in edges:
+        src = _safe_id(edge["source"])
+        dst = _safe_id(edge["target"])
+        lbl = edge.get("label", "")
+        if lbl:
+            lines.append(f"    {src} -->|{lbl}| {dst}")
+        else:
+            lines.append(f"    {src} --> {dst}")
+
+    return "\n".join(lines)
+
+
+def _build_dot(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    title: str = "attack_graph",
+) -> str:
+    gid = _safe_id(title)
+    lines: list[str] = [
+        f'digraph {gid} {{',
+        '    rankdir=LR;',
+        '    graph [fontname="Arial" bgcolor="#f8f9fa"];',
+        '    node [shape=box style="filled,rounded" fontname="Arial" '
+        'margin="0.3,0.1" fontsize=11];',
+        '    edge [fontname="Arial" fontsize=9 color="#555555"];',
+        "",
+    ]
+
+    for node in nodes:
+        nid = _safe_id(node["id"])
+        label = node["label"].replace('"', "'").replace("\n", "\\n")
+        ntype = node.get("type", "technique")
+        fill, font = _NODE_COLORS.get(ntype, ("#cccccc", "#000000"))
+        lines.append(
+            f'    {nid} [label="{label}" fillcolor="{fill}" fontcolor="{font}"];'
+        )
+
+    lines.append("")
+
+    for edge in edges:
+        src = _safe_id(edge["source"])
+        dst = _safe_id(edge["target"])
+        lbl = edge.get("label", "")
+        if lbl:
+            lines.append(f'    {src} -> {dst} [label="{lbl}"];')
+        else:
+            lines.append(f"    {src} -> {dst};")
+
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _make_cve_node(cve: dict[str, Any]) -> dict[str, Any]:
+    cve_id = cve.get("id", "CVE")
+    severity = (cve.get("severity") or "").upper()
+    score = cve.get("cvss_score", "N/A")
+    desc_short = (cve.get("description") or "")[:55].rstrip()
+    label = f"{cve_id}<br/>CVSS {score} {severity}<br/>{desc_short}..."
+    return {"id": cve_id, "label": label, "type": "cve", "metadata": cve}
+
+
+def _make_technique_node(tech: dict[str, Any]) -> dict[str, Any]:
+    tid = tech.get("id", "T?")
+    name = tech.get("name", "")
+    ntype = "subtechnique" if tech.get("is_subtechnique") else "technique"
+    label = f"{tid}<br/>{name}"
+    return {"id": tid, "label": label, "type": ntype, "metadata": tech}
+
+
+def _make_tactic_node(tactic_info: dict[str, Any]) -> dict[str, Any]:
+    tid = tactic_info.get("id", "TA?")
+    name = tactic_info.get("name", tid)
+    label = f"{tid}<br/>{name}"
+    return {"id": tid, "label": label, "type": "tactic", "metadata": tactic_info}
+
+
+def _make_weakness_node(cwe: str) -> dict[str, Any]:
+    return {"id": cwe, "label": f"{cwe}<br/>Weakness", "type": "weakness", "metadata": {"id": cwe}}
+
+
+def _match_techniques(
+    description: str, all_technique_objects: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Match ATT&CK techniques whose name appears in the CVE description."""
+    desc_lower = description.lower()
+    matched: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for obj in all_technique_objects:
+        if obj.get("x_mitre_deprecated") or obj.get("x_mitre_is_subtechnique"):
+            continue
+        name = obj.get("name", "").lower()
+        if name and name in desc_lower:
+            tech = _format_attack_technique(obj)
+            tid = tech.get("id")
+            if tid and tid not in seen:
+                seen.add(tid)
+                matched.append(tech)
+    return matched
+
+
 # ---------------------------------------------------------------------------
 # NVD tools
 # ---------------------------------------------------------------------------
@@ -270,13 +439,39 @@ async def get_cve_vulncheck(cve_id: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Combined CVE tool
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def get_cve(cve_id: str) -> dict[str, Any]:
+    """
+    Fetch CVE information from both NIST NVD and VulnCheck and merge the results.
+    Provides a comprehensive view including CVSS scores, description, exploits, and KEV status.
+    """
+    nvd_result, vc_result = await asyncio.gather(
+        get_cve_nist(cve_id), get_cve_vulncheck(cve_id)
+    )
+
+    merged: dict[str, Any] = {**nvd_result}
+    if "error" not in vc_result:
+        merged["epss_score"] = vc_result.get("epss_score")
+        merged["epss_percentile"] = vc_result.get("epss_percentile")
+        merged["exploits"] = vc_result.get("exploits", [])
+        merged["kev"] = vc_result.get("kev")
+    else:
+        merged["vulncheck_error"] = vc_result["error"]
+
+    return merged
+
+
+# ---------------------------------------------------------------------------
 # MITRE ATT&CK tools
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
 async def get_attack_technique(technique_id: str) -> dict[str, Any]:
     """
-    Fetch a MITRE ATT&CK technique or sub-technique by its ID from the Enterprise ATT&CK matrix.
+    Fetch a MITRE ATT&CK technique or sub-technique by its ID.
 
     Args:
         technique_id: ATT&CK technique ID, e.g. 'T1190', 'T1059.001'.
@@ -289,9 +484,8 @@ async def get_attack_technique(technique_id: str) -> dict[str, Any]:
         }
     )
 
-    # Filter out deprecated entries unless nothing else matches
     active = [o for o in objects if not o.get("x_mitre_deprecated", False)]
-    result_obj = (active or objects)
+    result_obj = active or objects
     if not result_obj:
         return {"error": f"Technique {technique_id} not found in Enterprise ATT&CK"}
 
@@ -325,12 +519,10 @@ async def search_attack_techniques(
     for obj in objects:
         if obj.get("x_mitre_deprecated"):
             continue
-
         name = obj.get("name", "")
         description = obj.get("description", "")
         if keyword_lower not in name.lower() and keyword_lower not in description.lower():
             continue
-
         if tactic_lower:
             phases = [
                 p["phase_name"]
@@ -339,7 +531,6 @@ async def search_attack_techniques(
             ]
             if tactic_lower not in phases:
                 continue
-
         results.append(_format_attack_technique(obj))
         if len(results) >= min(limit, 50):
             break
@@ -350,7 +541,7 @@ async def search_attack_techniques(
 @mcp.tool()
 async def get_attack_tactic(tactic: str) -> list[dict[str, Any]]:
     """
-    List all ATT&CK techniques belonging to a given tactic (top-level only, no sub-techniques).
+    List all ATT&CK techniques for a given tactic (top-level only, no sub-techniques).
 
     Args:
         tactic: Tactic name, e.g. 'initial-access', 'execution', 'persistence',
@@ -384,67 +575,181 @@ async def get_cve_with_ttps(cve_id: str) -> dict[str, Any]:
     """
     Fetch full CVE details (NVD + VulnCheck) and enrich with related MITRE ATT&CK techniques.
 
-    ATT&CK techniques are matched by:
-    1. Technique IDs explicitly referenced in NVD CVE tags.
-    2. Keyword search against the CVE description for known technique names.
-
     Args:
         cve_id: CVE identifier, e.g. 'CVE-2021-44228'.
     """
-    # Fetch CVE data and technique list concurrently
-    cve_task = get_cve(cve_id)
-    techniques_task = _fetch_attack_objects(
-        {"match[type]": "attack-pattern", "limit": 500}
+    cve_result, all_techniques = await asyncio.gather(
+        get_cve(cve_id),
+        _fetch_attack_objects({"match[type]": "attack-pattern", "limit": 500}),
     )
-    cve_result, all_techniques = await asyncio.gather(cve_task, techniques_task)
 
     if "error" in cve_result:
         return cve_result
 
-    description = (cve_result.get("description") or "").lower()
-    matched_ttps: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-
-    for obj in all_techniques:
-        if obj.get("x_mitre_deprecated") or obj.get("x_mitre_is_subtechnique"):
-            continue
-
-        name = obj.get("name", "").lower()
-        if name and name in description:
-            formatted = _format_attack_technique(obj)
-            tid = formatted.get("id")
-            if tid and tid not in seen_ids:
-                seen_ids.add(tid)
-                matched_ttps.append(formatted)
-
-    cve_result["mitre_attack_techniques"] = matched_ttps
+    cve_result["mitre_attack_techniques"] = _match_techniques(
+        cve_result.get("description") or "", all_techniques
+    )
     return cve_result
 
 
 # ---------------------------------------------------------------------------
-# Combined CVE tool
+# Attack graph tools
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-async def get_cve(cve_id: str) -> dict[str, Any]:
+async def build_attack_graph(cve_id: str) -> dict[str, Any]:
     """
-    Fetch CVE information from both NIST NVD and VulnCheck and merge the results.
-    Provides a comprehensive view including CVSS scores, description, exploits, and KEV status.
+    Build an attack graph for a CVE mapping the chain:
+      CVE → CWE weaknesses + ATT&CK Techniques → Tactics
+
+    Returns structured graph data (nodes/edges) plus two ready-to-render diagrams:
+      - mermaid: paste into any Mermaid renderer (GitHub, GitLab, mermaid.live)
+      - dot: render with Graphviz: dot -Tsvg graph.dot > graph.svg
+
+    Node types and colours:
+      CVE (red) → Technique (blue) → Tactic (green)
+      CVE (red) → Weakness/CWE (purple)
+
+    Args:
+        cve_id: CVE identifier, e.g. 'CVE-2021-44228'.
     """
-    nvd_result, vc_result = await asyncio.gather(
-        get_cve_nist(cve_id), get_cve_vulncheck(cve_id)
+    cve_result, all_techniques, tactics_map = await asyncio.gather(
+        get_cve(cve_id),
+        _fetch_attack_objects({"match[type]": "attack-pattern", "limit": 500}),
+        _get_tactics_map(),
     )
 
-    merged: dict[str, Any] = {**nvd_result}
-    if "error" not in vc_result:
-        merged["epss_score"] = vc_result.get("epss_score")
-        merged["epss_percentile"] = vc_result.get("epss_percentile")
-        merged["exploits"] = vc_result.get("exploits", [])
-        merged["kev"] = vc_result.get("kev")
-    else:
-        merged["vulncheck_error"] = vc_result["error"]
+    if "error" in cve_result:
+        return cve_result
 
-    return merged
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def add_node(n: dict[str, Any]) -> None:
+        if n["id"] not in seen_ids:
+            seen_ids.add(n["id"])
+            nodes.append(n)
+
+    cve_nid = cve_result["id"]
+    add_node(_make_cve_node(cve_result))
+
+    # CWE weakness nodes
+    for cwe in cve_result.get("weaknesses", []):
+        if cwe.startswith("CWE-"):
+            add_node(_make_weakness_node(cwe))
+            edges.append({"source": cve_nid, "target": cwe, "label": "weakness"})
+
+    # ATT&CK technique nodes matched from description
+    matched_techniques = _match_techniques(
+        cve_result.get("description") or "", all_techniques
+    )
+    for tech in matched_techniques:
+        tid = tech["id"]
+        add_node(_make_technique_node(tech))
+        edges.append({"source": cve_nid, "target": tid, "label": "exploits via"})
+
+        for phase in tech.get("tactics", []):
+            tactic_info = tactics_map.get(phase, {"id": phase, "name": phase})
+            tactic_id = tactic_info.get("id", phase)
+            add_node(_make_tactic_node({**tactic_info, "id": tactic_id}))
+            tactic_edge = {"source": tid, "target": tactic_id, "label": ""}
+            if tactic_edge not in edges:
+                edges.append(tactic_edge)
+
+    return {
+        "cve_id": cve_nid,
+        "nodes": nodes,
+        "edges": edges,
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "techniques_matched": [t["id"] for t in matched_techniques],
+        "mermaid": _build_mermaid(nodes, edges, title=f"Attack graph: {cve_nid}"),
+        "dot": _build_dot(nodes, edges, title=f"attack_graph_{_safe_id(cve_nid)}"),
+    }
+
+
+@mcp.tool()
+async def build_multi_cve_graph(cve_ids: list[str]) -> dict[str, Any]:
+    """
+    Build a combined attack graph for multiple CVEs showing shared and distinct TTPs.
+    Useful for threat campaign analysis — techniques used by more than one CVE are
+    highlighted in the returned 'shared_techniques' map.
+
+    Returns structured graph data plus Mermaid and Graphviz DOT diagrams.
+
+    Args:
+        cve_ids: List of CVE IDs (max 10), e.g. ['CVE-2021-44228', 'CVE-2021-45046'].
+    """
+    if len(cve_ids) > 10:
+        return {"error": "Maximum 10 CVEs per graph"}
+
+    cve_ids_clean = [c.upper().strip() for c in cve_ids]
+
+    results = await asyncio.gather(
+        *[get_cve(cid) for cid in cve_ids_clean],
+        _fetch_attack_objects({"match[type]": "attack-pattern", "limit": 500}),
+        _get_tactics_map(),
+    )
+
+    all_techniques: list[dict[str, Any]] = results[-2]  # type: ignore[assignment]
+    tactics_map: dict[str, Any] = results[-1]  # type: ignore[assignment]
+    cve_results: list[dict[str, Any]] = list(results[:-2])  # type: ignore[assignment]
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    technique_to_cves: dict[str, list[str]] = {}
+
+    def add_node(n: dict[str, Any]) -> None:
+        if n["id"] not in seen_ids:
+            seen_ids.add(n["id"])
+            nodes.append(n)
+
+    for cve_result in cve_results:
+        if "error" in cve_result:
+            continue
+
+        cve_nid = cve_result["id"]
+        add_node(_make_cve_node(cve_result))
+
+        for tech in _match_techniques(
+            cve_result.get("description") or "", all_techniques
+        ):
+            tid = tech["id"]
+            add_node(_make_technique_node(tech))
+            edge = {"source": cve_nid, "target": tid, "label": ""}
+            if edge not in edges:
+                edges.append(edge)
+            technique_to_cves.setdefault(tid, []).append(cve_nid)
+
+            for phase in tech.get("tactics", []):
+                tactic_info = tactics_map.get(phase, {"id": phase, "name": phase})
+                tactic_id = tactic_info.get("id", phase)
+                add_node(_make_tactic_node({**tactic_info, "id": tactic_id}))
+                tactic_edge = {"source": tid, "target": tactic_id, "label": ""}
+                if tactic_edge not in edges:
+                    edges.append(tactic_edge)
+
+    shared_techniques = {
+        tid: cves for tid, cves in technique_to_cves.items() if len(cves) > 1
+    }
+
+    label_ids = cve_ids_clean[:3]
+    title = "Campaign: " + ", ".join(label_ids)
+    if len(cve_ids_clean) > 3:
+        title += f" (+{len(cve_ids_clean) - 3} more)"
+
+    return {
+        "cve_ids": cve_ids_clean,
+        "nodes": nodes,
+        "edges": edges,
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "shared_techniques": shared_techniques,
+        "mermaid": _build_mermaid(nodes, edges, title=title),
+        "dot": _build_dot(nodes, edges, title="multi_cve_attack_graph"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +767,8 @@ def server_info() -> str:
         f"  VULNCHECK_API_KEY: {vc_status}\n"
         "CVE tools:    get_cve, get_cve_nist, get_cve_vulncheck, search_cves_nist\n"
         "ATT&CK tools: get_attack_technique, search_attack_techniques, "
-        "get_attack_tactic, get_cve_with_ttps"
+        "get_attack_tactic, get_cve_with_ttps\n"
+        "Graph tools:  build_attack_graph, build_multi_cve_graph"
     )
 
 
