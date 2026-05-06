@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import os
 import re
 from typing import Any
@@ -21,6 +22,7 @@ TAXII_API_ROOT = "https://attack-taxii.mitre.org/api/v21"
 NVD_API_KEY = os.getenv("NVD_API_KEY")
 VULNCHECK_API_KEY = os.getenv("VULNCHECK_API_KEY")
 SHODAN_API_KEY = os.getenv("SHODAN_API_KEY")
+WORLDMONITOR_API_KEY = os.getenv("WORLDMONITOR_API_KEY")
 
 _attack_collection_id: str | None = None
 _tactics_cache: dict[str, dict[str, Any]] = {}
@@ -1718,6 +1720,433 @@ async def osint_domain_recon(domain: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# WorldMonitor — proxy client
+# koala73/worldmonitor (AGPL-3.0)
+# Requires: WORLDMONITOR_API_KEY in .env
+# ---------------------------------------------------------------------------
+
+_WM_MCP_URL = "https://worldmonitor.app/api/mcp"
+_WM_COUNTER = 0
+
+
+async def _wm_call(tool_name: str, arguments: dict[str, Any], timeout: float = 30) -> Any:
+    """Call a WorldMonitor MCP tool via JSON-RPC 2.0 and unwrap the result."""
+    global _WM_COUNTER
+    if not WORLDMONITOR_API_KEY:
+        return {"error": "WORLDMONITOR_API_KEY is not set — get a key at worldmonitor.app"}
+
+    _WM_COUNTER += 1
+    payload = {
+        "jsonrpc": "2.0",
+        "id": _WM_COUNTER,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments},
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                _WM_MCP_URL,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {WORLDMONITOR_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        return {"error": f"WorldMonitor API HTTP {e.response.status_code}"}
+    except httpx.TimeoutException:
+        return {"error": f"WorldMonitor API timed out after {timeout}s"}
+    except Exception as e:
+        return {"error": str(e)}
+
+    if "error" in data:
+        err = data["error"]
+        return {"error": err.get("message", str(err)) if isinstance(err, dict) else str(err)}
+
+    content = data.get("result", {}).get("content", [])
+    if not content:
+        return {"error": "Empty response from WorldMonitor"}
+
+    text = content[0].get("text", "") if content else ""
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return {"text": text}
+
+
+# ---------------------------------------------------------------------------
+# WorldMonitor — cache-read tools (near-real-time, millisecond latency)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def wm_get_market_data(focus: str = "all") -> Any:
+    """
+    Fetch live global market data from WorldMonitor.
+    Covers equities (92 exchanges), crypto, and commodities.
+    Sourced from Finnhub, Yahoo Finance, and CoinGecko via Upstash Redis cache.
+
+    Args:
+        focus: 'stocks' | 'crypto' | 'commodities' | 'all'
+    """
+    return await _wm_call("get_market_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_conflict_events(region: str = "", limit: int = 20) -> Any:
+    """
+    Fetch armed conflict events from WorldMonitor.
+    Sourced from UCDP and ACLED databases.
+
+    Args:
+        region: Optional region filter (e.g. 'Middle East', 'Ukraine', 'Africa').
+        limit:  Maximum events to return (default 20).
+    """
+    args: dict[str, Any] = {"limit": limit}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_conflict_events", args)
+
+
+@mcp.tool()
+async def wm_get_aviation_data(focus: str = "all") -> Any:
+    """
+    Fetch live aviation intelligence from WorldMonitor.
+    Covers ADS-B flight tracking, NOTAM airspace closures, and anomaly alerts.
+    Sourced from OpenSky, AviationStack, ICAO, and Wingbits.
+
+    Args:
+        focus: 'tracking' | 'alerts' | 'notams' | 'all'
+    """
+    return await _wm_call("get_aviation_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_climate_data(focus: str = "all") -> Any:
+    """
+    Fetch climate intelligence from WorldMonitor.
+    Covers temperature anomalies, natural disasters, CO2 levels, ocean temps, and sea ice.
+    Sourced from ReliefWeb, NOAA, and satellite data.
+
+    Args:
+        focus: 'anomalies' | 'disasters' | 'co2' | 'ocean' | 'ice' | 'all'
+    """
+    return await _wm_call("get_climate_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_cyber_threats(focus: str = "all") -> Any:
+    """
+    Fetch cyber threat intelligence from WorldMonitor.
+    Covers active threat actors, advisories, DDoS anomalies, and vulnerability exploits.
+    Sourced from Cloudflare Radar and curated threat feeds.
+
+    Args:
+        focus: 'threats' | 'advisories' | 'ddos' | 'all'
+    """
+    return await _wm_call("get_cyber_threats", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_economic_data(focus: str = "all", region: str = "") -> Any:
+    """
+    Fetch macroeconomic intelligence from WorldMonitor.
+    Covers IMF WEO projections, FRED rates, Eurostat, BIS banking stats, trade flows,
+    consumer prices, and food security indices.
+
+    Args:
+        focus:  'macro' | 'trade' | 'financial' | 'consumer' | 'all'
+        region: Optional region filter (e.g. 'EU', 'US', 'Asia').
+    """
+    args: dict[str, Any] = {"focus": focus}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_economic_data", args)
+
+
+@mcp.tool()
+async def wm_get_natural_events(event_type: str = "all", limit: int = 20) -> Any:
+    """
+    Fetch natural disaster and hazard events from WorldMonitor.
+    Covers earthquakes, wildfires, floods, and volcanic activity.
+
+    Args:
+        event_type: 'earthquake' | 'wildfire' | 'flood' | 'volcanic' | 'all'
+        limit:      Maximum events to return.
+    """
+    return await _wm_call("get_natural_events", {"type": event_type, "limit": limit})
+
+
+@mcp.tool()
+async def wm_get_sanctions_data(focus: str = "all") -> Any:
+    """
+    Fetch sanctions intelligence from WorldMonitor.
+    Covers sanctioned entities, pressure indices, and regime analysis.
+
+    Args:
+        focus: 'pressure' | 'entities' | 'all'
+    """
+    return await _wm_call("get_sanctions_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_supply_chain_data(focus: str = "all") -> Any:
+    """
+    Fetch global supply chain intelligence from WorldMonitor.
+    Covers maritime chokepoints (Suez, Hormuz, Malacca), port activity, and shipping stress.
+    Sourced from AISStream, PortWatch, and Corridor Risk.
+
+    Args:
+        focus: 'chokepoints' | 'shipping' | 'portwatch' | 'all'
+    """
+    return await _wm_call("get_supply_chain_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_military_data(focus: str = "all") -> Any:
+    """
+    Fetch military intelligence from WorldMonitor.
+    Covers tracked military flights, theater posture assessments, and USNI fleet positioning.
+    Sourced from ADS-B data and open-source military tracking.
+
+    Args:
+        focus: 'flights' | 'posture' | 'fleet' | 'all'
+    """
+    return await _wm_call("get_military_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_seismology_data(min_magnitude: float = 4.0, limit: int = 20) -> Any:
+    """
+    Fetch seismology data from WorldMonitor.
+    Recent earthquake events with location, depth, and magnitude.
+
+    Args:
+        min_magnitude: Minimum Richter magnitude to include (default 4.0).
+        limit:         Maximum events to return (default 20).
+    """
+    return await _wm_call("get_seismology_data", {"min_magnitude": min_magnitude, "limit": limit})
+
+
+@mcp.tool()
+async def wm_get_wildfire_data(region: str = "", limit: int = 20) -> Any:
+    """
+    Fetch active wildfire detections from WorldMonitor.
+    Sourced from NASA FIRMS satellite thermal anomaly data.
+
+    Args:
+        region: Optional region filter (e.g. 'North America', 'Europe', 'Australia').
+        limit:  Maximum fire detections to return.
+    """
+    args: dict[str, Any] = {"limit": limit}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_wildfire_data", args)
+
+
+@mcp.tool()
+async def wm_get_radiation_data(region: str = "") -> Any:
+    """
+    Fetch radiation monitoring data from WorldMonitor.
+    Environmental radiation observations from global sensor networks.
+
+    Args:
+        region: Optional region filter.
+    """
+    args: dict[str, Any] = {}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_radiation_data", args)
+
+
+@mcp.tool()
+async def wm_get_displacement_data(region: str = "") -> Any:
+    """
+    Fetch population displacement and refugee data from WorldMonitor.
+    Sourced from UNHCR displacement summaries.
+
+    Args:
+        region: Optional region filter.
+    """
+    args: dict[str, Any] = {}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_displacement_data", args)
+
+
+@mcp.tool()
+async def wm_get_prediction_markets(focus: str = "all") -> Any:
+    """
+    Fetch prediction market odds from WorldMonitor.
+    Sourced from Polymarket covering geopolitical, economic, and conflict events.
+
+    Args:
+        focus: 'political' | 'economic' | 'conflict' | 'all'
+    """
+    return await _wm_call("get_prediction_markets", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_unrest_events(region: str = "", limit: int = 20) -> Any:
+    """
+    Fetch civil unrest and protest events from WorldMonitor.
+    Covers protests, riots, strikes, and government crackdowns.
+
+    Args:
+        region: Optional region filter.
+        limit:  Maximum events to return.
+    """
+    args: dict[str, Any] = {"limit": limit}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_unrest_events", args)
+
+
+@mcp.tool()
+async def wm_get_gpsjam_data() -> Any:
+    """
+    Fetch GPS interference (jamming/spoofing) data from WorldMonitor.
+    Sourced from Wingbits ADS-B network correlation analysis.
+    Shows active jamming zones with geographic coverage.
+    """
+    return await _wm_call("get_gpsjam_data", {})
+
+
+@mcp.tool()
+async def wm_get_weather_alerts(region: str = "") -> Any:
+    """
+    Fetch active severe weather alerts from WorldMonitor.
+    Covers storms, floods, heat events, and other extreme weather.
+
+    Args:
+        region: Optional region filter.
+    """
+    args: dict[str, Any] = {}
+    if region:
+        args["region"] = region
+    return await _wm_call("get_weather_alerts", args)
+
+
+@mcp.tool()
+async def wm_get_energy_data(focus: str = "all") -> Any:
+    """
+    Fetch energy intelligence from WorldMonitor.
+    Covers crude oil inventories, natural gas, SPR levels, and energy infrastructure.
+    Sourced from EIA (US Energy Information Administration).
+
+    Args:
+        focus: 'prices' | 'infrastructure' | 'storage' | 'all'
+    """
+    return await _wm_call("get_energy_data", {"focus": focus})
+
+
+@mcp.tool()
+async def wm_get_health_data(focus: str = "all") -> Any:
+    """
+    Fetch global health intelligence from WorldMonitor.
+    Covers disease outbreaks, vaccine-preventable disease (VPD) tracker,
+    and epidemic risk indicators.
+
+    Args:
+        focus: 'outbreaks' | 'vpd' | 'risk' | 'all'
+    """
+    return await _wm_call("get_health_data", {"focus": focus})
+
+
+# ---------------------------------------------------------------------------
+# WorldMonitor — AI/RPC tools (LLM-synthesised, up to 30s)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def wm_get_world_brief(focus: str = "") -> Any:
+    """
+    Fetch an AI-synthesised global intelligence brief from WorldMonitor.
+    Assembles context from all data domains and produces an executive summary
+    of the most significant current world events and risk signals.
+    Response time up to 30 seconds.
+
+    Args:
+        focus: Optional comma-separated domain focus
+               (e.g. 'conflict,market,cyber'). Empty = all domains.
+    """
+    args: dict[str, Any] = {}
+    if focus:
+        args["focus"] = focus
+    return await _wm_call("get_world_brief", args, timeout=35)
+
+
+@mcp.tool()
+async def wm_get_country_brief(country: str, focus: str = "") -> Any:
+    """
+    Fetch an AI-synthesised per-country intelligence brief from WorldMonitor.
+    Covers political stability, economic indicators, conflict activity,
+    sanctions exposure, and displacement data for a single country.
+    Response time up to 30 seconds.
+
+    Args:
+        country: Country name or ISO code, e.g. 'Iran', 'UA', 'China'.
+        focus:   Optional domain focus (e.g. 'economic,military').
+    """
+    args: dict[str, Any] = {"country": country}
+    if focus:
+        args["focus"] = focus
+    return await _wm_call("get_country_brief", args, timeout=35)
+
+
+@mcp.tool()
+async def wm_analyze_situation(
+    query: str,
+    domain_focus: str = "",
+    geo_context: str = "",
+) -> Any:
+    """
+    Run a cross-domain situation analysis using WorldMonitor's AI analyst.
+    The analyst assembles relevant real-time data across all intelligence
+    domains and produces a structured analytical assessment.
+    Response time up to 30 seconds.
+
+    Args:
+        query:        The analytical question or scenario, e.g.
+                      'What is the current threat posture in the Red Sea?'
+        domain_focus: Optional comma-separated domains to prioritise
+                      (e.g. 'maritime,military,sanctions').
+        geo_context:  Optional geographic scope (e.g. 'Middle East', 'Taiwan Strait').
+    """
+    args: dict[str, Any] = {"query": query}
+    if domain_focus:
+        args["domain_focus"] = domain_focus
+    if geo_context:
+        args["geo_context"] = geo_context
+    return await _wm_call("analyze_situation", args, timeout=35)
+
+
+@mcp.tool()
+async def wm_generate_forecasts(
+    topic: str,
+    timeframe: str = "90d",
+    domains: str = "",
+) -> Any:
+    """
+    Generate AI-powered geopolitical and economic forecasts using WorldMonitor.
+    Produces probabilistic scenario forecasts grounded in real-time intelligence.
+    Response time up to 30 seconds.
+
+    Args:
+        topic:     Forecast topic, e.g. 'Iran nuclear negotiations',
+                   'Taiwan Strait military escalation', 'EUR/USD trajectory'.
+        timeframe: Forecast horizon — '30d', '90d', '180d', '1y' (default '90d').
+        domains:   Optional comma-separated domain focus
+                   (e.g. 'conflict,economic,sanctions').
+    """
+    args: dict[str, Any] = {"topic": topic, "timeframe": timeframe}
+    if domains:
+        args["domains"] = domains
+    return await _wm_call("generate_forecasts", args, timeout=35)
+
+
+# ---------------------------------------------------------------------------
 # Server info resource
 # ---------------------------------------------------------------------------
 
@@ -1725,21 +2154,35 @@ async def osint_domain_recon(domain: str) -> dict[str, Any]:
 def server_info() -> str:
     """Return server capabilities."""
     nvd_status = "configured" if NVD_API_KEY else "not set (rate-limited to 5 req/30s)"
-    vc_status = "configured" if VULNCHECK_API_KEY else "not set (VulnCheck tools unavailable)"
+    vc_status  = "configured" if VULNCHECK_API_KEY else "not set (VulnCheck tools unavailable)"
+    sh_status  = "configured" if SHODAN_API_KEY else "not set"
+    wm_status  = "configured" if WORLDMONITOR_API_KEY else "not set (WorldMonitor tools unavailable)"
     return (
-        "CVE MCP Server\n"
-        f"  NVD_API_KEY: {nvd_status}\n"
-        f"  VULNCHECK_API_KEY: {vc_status}\n"
-        "CVE tools:    get_cve, get_cve_nist, get_cve_vulncheck, search_cves_nist\n"
-        "ATT&CK tools: get_attack_technique, search_attack_techniques, "
+        "Security Intelligence MCP Server\n"
+        f"  NVD_API_KEY:           {nvd_status}\n"
+        f"  VULNCHECK_API_KEY:     {vc_status}\n"
+        f"  SHODAN_API_KEY:        {sh_status}\n"
+        f"  WORLDMONITOR_API_KEY:  {wm_status}\n"
+        "\n"
+        "CVE tools:         get_cve, get_cve_nist, get_cve_vulncheck, search_cves_nist\n"
+        "ATT&CK tools:      get_attack_technique, search_attack_techniques, "
         "get_attack_tactic, get_cve_with_ttps\n"
-        "Graph tools:  build_attack_graph, build_multi_cve_graph\n"
-        "IOC tools:    extract_iocs_from_url, extract_iocs_from_file\n"
-        "OSINT tools:  osint_domain_recon, whois_rdap_lookup, "
+        "Graph tools:       build_attack_graph, build_multi_cve_graph\n"
+        "IOC tools:         extract_iocs_from_url, extract_iocs_from_file\n"
+        "OSINT tools:       osint_domain_recon, whois_rdap_lookup, "
         "search_certificate_transparency, search_wayback_machine, "
         "check_email_security, probe_microsoft_tenant, "
         "scan_text_for_secrets, scan_url_for_secrets, "
-        f"generate_osint_dorks, search_shodan (key: {'set' if SHODAN_API_KEY else 'not set'})"
+        "generate_osint_dorks, search_shodan\n"
+        "WorldMonitor tools (cache): wm_get_market_data, wm_get_conflict_events, "
+        "wm_get_aviation_data, wm_get_climate_data, wm_get_cyber_threats, "
+        "wm_get_economic_data, wm_get_natural_events, wm_get_sanctions_data, "
+        "wm_get_supply_chain_data, wm_get_military_data, wm_get_seismology_data, "
+        "wm_get_wildfire_data, wm_get_radiation_data, wm_get_displacement_data, "
+        "wm_get_prediction_markets, wm_get_unrest_events, wm_get_gpsjam_data, "
+        "wm_get_weather_alerts, wm_get_energy_data, wm_get_health_data\n"
+        "WorldMonitor tools (AI):    wm_get_world_brief, wm_get_country_brief, "
+        "wm_analyze_situation, wm_generate_forecasts"
     )
 
 
