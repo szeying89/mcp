@@ -1,9 +1,12 @@
 import asyncio
+import io
 import os
 import re
 from typing import Any
 
 import httpx
+import pdfplumber
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
@@ -753,6 +756,211 @@ async def build_multi_cve_graph(cve_ids: list[str]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# IOC extraction helpers
+# ---------------------------------------------------------------------------
+
+# Compiled IOC patterns — order matters: longer hashes before shorter ones
+_RE_SHA512  = re.compile(r'\b[0-9a-fA-F]{128}\b')
+_RE_SHA256  = re.compile(r'\b[0-9a-fA-F]{64}\b')
+_RE_SHA1    = re.compile(r'\b[0-9a-fA-F]{40}\b')
+_RE_MD5     = re.compile(r'\b[0-9a-fA-F]{32}\b')
+_RE_IPV4    = re.compile(
+    r'\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}'
+    r'(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+)
+_RE_IPV6    = re.compile(
+    r'\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b'
+    r'|(?:[0-9a-fA-F]{1,4}:){1,7}:'
+    r'|::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}'
+)
+_RE_URL     = re.compile(r'https?://[^\s<>"\')\]]+')
+_RE_DOMAIN  = re.compile(
+    r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)'
+    r'+(?:com|net|org|edu|gov|mil|io|co|uk|de|fr|ru|cn|info|biz'
+    r'|onion|xyz|top|app|dev|cloud|site|tech|media|store|shop)\b',
+    re.IGNORECASE,
+)
+_RE_EMAIL   = re.compile(r'\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b')
+_RE_CVE     = re.compile(r'\bCVE-\d{4}-\d{4,}\b', re.IGNORECASE)
+_RE_REGISTRY = re.compile(
+    r'\b(?:HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKLM|HKCU'
+    r'|HKEY_CLASSES_ROOT|HKCR|HKEY_USERS|HKU'
+    r'|HKEY_CURRENT_CONFIG|HKCC)\\[^\s"\'<>\n]+',
+    re.IGNORECASE,
+)
+
+# Private / non-routable IPv4 ranges to exclude
+_PRIVATE_IP = re.compile(
+    r'^(?:10\.\d+\.\d+\.\d+'
+    r'|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+'
+    r'|192\.168\.\d+\.\d+'
+    r'|127\.\d+\.\d+\.\d+'
+    r'|0\.0\.0\.0'
+    r'|255\.255\.255\.255)$'
+)
+
+# Version-number-like patterns that match the IPv4 regex but aren't IPs
+_VERSION_LIKE = re.compile(r'^\d+\.\d+\.\d+\.\d+$')
+
+
+def _refang(text: str) -> str:
+    """Normalise defanged IOCs common in threat reports."""
+    text = re.sub(r'hxxps?', lambda m: m.group().replace('xx', 'tt'), text, flags=re.IGNORECASE)
+    text = re.sub(r'\[\.\]|\(\.\)', '.', text)
+    text = re.sub(r'\[://\]', '://', text)
+    return text
+
+
+def _extract_iocs(text: str) -> dict[str, list[str]]:
+    """Run all IOC patterns against plain text and return deduplicated results."""
+    text = _refang(text)
+
+    # Extract hashes in length order so sha256 hits don't bleed into sha512 etc.
+    sha512  = sorted({m for m in _RE_SHA512.findall(text)})
+    # Remove sha512 matches before looking for sha256 to avoid false overlaps
+    text_no512 = _RE_SHA512.sub(' ', text)
+    sha256  = sorted({m for m in _RE_SHA256.findall(text_no512)})
+    text_no256 = _RE_SHA256.sub(' ', text_no512)
+    sha1    = sorted({m for m in _RE_SHA1.findall(text_no256)})
+    text_no1 = _RE_SHA1.sub(' ', text_no256)
+    md5     = sorted({m for m in _RE_MD5.findall(text_no1)})
+
+    raw_ips = _RE_IPV4.findall(text)
+    ips = sorted({
+        ip for ip in raw_ips
+        if not _PRIVATE_IP.match(ip) and not _VERSION_LIKE.match(ip)
+    })
+
+    ipv6    = sorted({m for m in _RE_IPV6.findall(text) if '::' not in m or m.count(':') >= 2})
+    urls    = sorted({m.rstrip('.,;') for m in _RE_URL.findall(text)})
+    emails  = sorted({m for m in _RE_EMAIL.findall(text)})
+    cves    = sorted({m.upper() for m in _RE_CVE.findall(text)})
+    domains = sorted({
+        m.lower() for m in _RE_DOMAIN.findall(text)
+        # Exclude domains that are just parts of already-found URLs or emails
+        if not any(m.lower() in u for u in urls)
+        and not any(m.lower() in e for e in emails)
+    })
+    registry = sorted({m for m in _RE_REGISTRY.findall(text)})
+
+    return {
+        "ipv4":          ips,
+        "ipv6":          ipv6,
+        "urls":          urls,
+        "domains":       domains,
+        "emails":        emails,
+        "md5":           md5,
+        "sha1":          sha1,
+        "sha256":        sha256,
+        "sha512":        sha512,
+        "cves":          cves,
+        "registry_keys": registry,
+    }
+
+
+def _ioc_summary(iocs: dict[str, list[str]]) -> dict[str, int]:
+    return {k: len(v) for k, v in iocs.items() if v}
+
+
+async def _fetch_text_from_url(url: str) -> tuple[str, str]:
+    """
+    Fetch a URL and return (plain_text, detected_type).
+    detected_type is 'pdf' or 'html'.
+    """
+    async with httpx.AsyncClient(
+        timeout=60,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; IOC-Extractor/1.0)"},
+    ) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+
+    if "pdf" in content_type or url.lower().endswith(".pdf"):
+        with pdfplumber.open(io.BytesIO(resp.content)) as pdf:
+            text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+        return text, "pdf"
+
+    soup = BeautifulSoup(resp.text, "lxml")
+    for tag in soup(["script", "style", "noscript", "head"]):
+        tag.decompose()
+    return soup.get_text(separator=" ", strip=True), "html"
+
+
+# ---------------------------------------------------------------------------
+# IOC extraction tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+async def extract_iocs_from_url(url: str) -> dict[str, Any]:
+    """
+    Fetch a URL (webpage or PDF report) and extract all Indicators of Compromise (IOCs).
+
+    Handles defanged IOCs common in threat reports (hxxp, [.], (.) notation).
+    Automatically detects PDF vs HTML content via Content-Type header.
+
+    Extracted IOC types:
+      ipv4, ipv6, urls, domains, emails,
+      md5, sha1, sha256, sha512, cves, registry_keys
+
+    Args:
+        url: Full URL of the webpage or PDF, e.g. a threat report on any domain.
+    """
+    try:
+        text, source_type = await _fetch_text_from_url(url)
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP {e.response.status_code} fetching {url}"}
+    except Exception as e:
+        return {"error": str(e)}
+
+    iocs = _extract_iocs(text)
+    return {
+        "source": url,
+        "source_type": source_type,
+        "summary": _ioc_summary(iocs),
+        "iocs": iocs,
+    }
+
+
+@mcp.tool()
+async def extract_iocs_from_file(file_path: str) -> dict[str, Any]:
+    """
+    Extract IOCs from a local file — PDF or plain text (e.g. a saved threat report).
+
+    Handles defanged IOCs (hxxp, [.], (.) notation).
+
+    Extracted IOC types:
+      ipv4, ipv6, urls, domains, emails,
+      md5, sha1, sha256, sha512, cves, registry_keys
+
+    Args:
+        file_path: Absolute path to a .pdf or .txt / .log file on the local filesystem.
+    """
+    if not os.path.isfile(file_path):
+        return {"error": f"File not found: {file_path}"}
+
+    try:
+        if file_path.lower().endswith(".pdf"):
+            with pdfplumber.open(file_path) as pdf:
+                text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+            source_type = "pdf"
+        else:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            source_type = "text"
+    except Exception as e:
+        return {"error": f"Failed to read file: {e}"}
+
+    iocs = _extract_iocs(text)
+    return {
+        "source": file_path,
+        "source_type": source_type,
+        "summary": _ioc_summary(iocs),
+        "iocs": iocs,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Server info resource
 # ---------------------------------------------------------------------------
 
@@ -768,7 +976,8 @@ def server_info() -> str:
         "CVE tools:    get_cve, get_cve_nist, get_cve_vulncheck, search_cves_nist\n"
         "ATT&CK tools: get_attack_technique, search_attack_techniques, "
         "get_attack_tactic, get_cve_with_ttps\n"
-        "Graph tools:  build_attack_graph, build_multi_cve_graph"
+        "Graph tools:  build_attack_graph, build_multi_cve_graph\n"
+        "IOC tools:    extract_iocs_from_url, extract_iocs_from_file"
     )
 
 

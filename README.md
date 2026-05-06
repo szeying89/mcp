@@ -1,6 +1,6 @@
 # CVE MCP Server
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches CVE information from **NIST NVD** and **VulnCheck**, enriches results with **MITRE ATT&CK** TTPs, and generates **attack graph visualizations**.
+A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches CVE information from **NIST NVD** and **VulnCheck**, enriches results with **MITRE ATT&CK** TTPs, generates **attack graph visualizations**, and **extracts IOCs** from webpages and PDF reports.
 
 ## Tools
 
@@ -43,6 +43,21 @@ Both graph tools return:
 | Sub-technique | Light blue | ATT&CK sub-technique |
 | Tactic | Green | ATT&CK tactic phase |
 | Weakness | Purple | CWE weakness from NVD |
+
+### IOC extraction tools
+
+| Tool | Description |
+|------|-------------|
+| `extract_iocs_from_url(url)` | Fetch a URL (webpage or PDF) and extract all IOCs |
+| `extract_iocs_from_file(file_path)` | Extract IOCs from a local PDF or text file |
+
+Both tools:
+- Auto-detect PDF vs HTML (via `Content-Type` header or file extension)
+- Refang defanged indicators (`hxxp`, `[.]`, `(.)` notation common in threat reports)
+- Filter private/loopback IPs and version-number false positives
+- Return a `summary` (counts per type) and full `iocs` dict
+
+**Extracted IOC types:** `ipv4`, `ipv6`, `urls`, `domains`, `emails`, `md5`, `sha1`, `sha256`, `sha512`, `cves`, `registry_keys`
 
 ## Resources
 
@@ -89,6 +104,11 @@ python server.py
 ## Example Usage
 
 ```
+# Extract IOCs from a threat report webpage or PDF
+extract_iocs_from_url("https://example.com/threat-report.pdf")
+extract_iocs_from_url("https://example.com/blog/apt-campaign")
+extract_iocs_from_file("/reports/malware-analysis.pdf")
+
 # Single CVE attack graph (Mermaid + Graphviz DOT)
 build_attack_graph("CVE-2021-44228")
 
