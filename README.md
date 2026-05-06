@@ -1,6 +1,6 @@
 # CVE MCP Server
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches CVE information from **NIST NVD** and **VulnCheck**, enriches results with **MITRE ATT&CK** TTPs, generates **attack graph visualizations**, and **extracts IOCs** from webpages and PDF reports.
+A [Model Context Protocol](https://modelcontextprotocol.io) server that fetches CVE information from **NIST NVD** and **VulnCheck**, enriches results with **MITRE ATT&CK** TTPs, generates **attack graph visualizations**, **extracts IOCs** from webpages and PDF reports, and performs **OSINT domain reconnaissance**.
 
 ## Tools
 
@@ -59,6 +59,25 @@ Both tools:
 
 **Extracted IOC types:** `ipv4`, `ipv6`, `urls`, `domains`, `emails`, `md5`, `sha1`, `sha256`, `sha512`, `cves`, `registry_keys`
 
+### OSINT tools
+
+Capabilities ported from [elementalsouls/Claude-OSINT](https://github.com/elementalsouls/Claude-OSINT) (MIT).
+
+| Tool | Description |
+|------|-------------|
+| `osint_domain_recon(domain)` | All-in-one recon: RDAP + CT logs + Wayback + email security + MS tenant (concurrent) |
+| `whois_rdap_lookup(target)` | RDAP lookup for a domain or IP — registrar, nameservers, dates, CIDR |
+| `search_certificate_transparency(domain, limit)` | crt.sh CT log subdomain discovery |
+| `search_wayback_machine(domain, limit)` | Wayback Machine CDX API — historical URLs and interesting paths |
+| `check_email_security(domain)` | SPF / DMARC / DKIM audit with spoofing risk scoring |
+| `probe_microsoft_tenant(domain)` | Azure/Entra tenant GUID, namespace type, federation, ADFS, SharePoint |
+| `scan_text_for_secrets(text, source)` | 48-pattern secret scanner (AWS, GCP, GitHub, Stripe, AI API keys, JWTs, private keys…) |
+| `scan_url_for_secrets(url)` | Fetch a URL then scan for hardcoded secrets |
+| `generate_osint_dorks(target)` | Generate Google + Shodan dork queries, high-value ports, and API probe paths |
+| `search_shodan(query, limit)` | Shodan host search (requires `SHODAN_API_KEY`) |
+
+> **Authorised use only.** Only target domains you own or have explicit written permission to test.
+
 ## Resources
 
 | URI | Description |
@@ -71,6 +90,7 @@ Both tools:
 |----------|----------|-------------|
 | `NVD_API_KEY` | Optional | NIST NVD API key — raises rate limit from 5 to 50 req/30s |
 | `VULNCHECK_API_KEY` | Required for VulnCheck tools | VulnCheck API token |
+| `SHODAN_API_KEY` | Required for `search_shodan` | Shodan API key |
 
 ## Installation
 
@@ -102,6 +122,27 @@ python server.py
 ```
 
 ## Example Usage
+
+```
+# Full OSINT recon (RDAP + CT + Wayback + email + MS tenant, all concurrent)
+osint_domain_recon("example.com")
+
+# Individual OSINT tools
+whois_rdap_lookup("example.com")
+whois_rdap_lookup("1.1.1.1")
+search_certificate_transparency("example.com")
+search_wayback_machine("example.com", limit=50)
+check_email_security("example.com")
+probe_microsoft_tenant("example.com")
+
+# Secret scanning
+scan_text_for_secrets("AKIAIOSFODNN7EXAMPLE secret=abc123", source="config.yaml")
+scan_url_for_secrets("https://example.com/config.js")
+
+# Dork generation + Shodan search
+generate_osint_dorks("example.com")
+search_shodan("hostname:example.com port:443")
+```
 
 ```
 # Extract IOCs from a threat report webpage or PDF
